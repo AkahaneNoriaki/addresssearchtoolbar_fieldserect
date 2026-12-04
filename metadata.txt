@@ -1,7 +1,7 @@
 [general]
 name=Address Search Toolbar (FieldSelect + FileSearch)
 description=フリーワードと「さらに絞り込み」で、選択フォルダ配下のファイル名（PDF/画像/Excel/Word等）を検索し、必要ならレイヤ属性も絞り込みます。
-version=1.0.0
+version=1.1.0
 qgisMinimumVersion=3.28
 supportsQt6=True
 author=Akahane,Noriaki
