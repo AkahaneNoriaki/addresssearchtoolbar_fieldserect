@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Any
 
@@ -116,6 +117,10 @@ class AddressSearchDialog(QDialog):
         # 直前に選択していたレイヤ（クリア時の removeSelection 用）
         self._last_layer_id: Optional[str] = None
 
+        # 検索結果（テーブル表示中）の元レイヤと地物ID
+        self._result_layer_id: Optional[str] = None
+        self._result_fids: List[int] = []
+
         self.setWindowTitle("属性検索（フリーワード＋機能拡張）")
         self.setMinimumWidth(820)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMinimizeButtonHint)
@@ -145,6 +150,11 @@ class AddressSearchDialog(QDialog):
         self.toggle_adv.clicked.connect(self._toggle_advanced)
 
         self.tbl_results.cellDoubleClicked.connect(self._zoom_from_result_row)
+        self.tbl_results.itemSelectionChanged.connect(self._on_result_selection_changed)
+        self.btn_res_select_all.clicked.connect(self.tbl_results.selectAll)
+        self.btn_res_clear_sel.clicked.connect(self.tbl_results.clearSelection)
+        self.btn_res_zoom.clicked.connect(self._zoom_to_selected_results)
+        self.btn_res_export.clicked.connect(self.export_selected_to_temp_layer)
         self.list_files.itemDoubleClicked.connect(self._open_selected_file)
 
         QgsProject.instance().layersAdded.connect(lambda *_: self.refresh_layers())
@@ -257,18 +267,37 @@ class AddressSearchDialog(QDialog):
         root.addLayout(row_btn)
 
         # ---- results table ----
-        box_res = QGroupBox("検索結果（属性テーブル）※ ダブルクリックで地物へズーム")
+        box_res = QGroupBox(
+            "検索結果（属性テーブル）※ Ctrl/Shift+クリックで複数選択、ダブルクリックで地物へズーム"
+        )
         vr = QVBoxLayout(box_res)
 
         self.tbl_results = QTableWidget()
         self.tbl_results.setColumnCount(0)
         self.tbl_results.setRowCount(0)
         self.tbl_results.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl_results.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl_results.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tbl_results.horizontalHeader().setStretchLastSection(True)
         self.tbl_results.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
 
         vr.addWidget(self.tbl_results)
+
+        row_res = QHBoxLayout()
+        self.btn_res_select_all = QPushButton("すべて選択")
+        self.btn_res_clear_sel = QPushButton("選択解除")
+        self.btn_res_zoom = QPushButton("選択へズーム")
+        self.btn_res_export = QPushButton("選択を一時レイヤに出力")
+        self.btn_res_export.setToolTip(
+            "選択した行の地物を、同じ属性・座標系の一時レイヤ（メモリレイヤ）としてプロジェクトに追加します"
+        )
+        self.lbl_res_count = QLabel("選択：0 件")
+        self.lbl_res_count.setStyleSheet("color:#555;")
+        row_res.addWidget(self.btn_res_select_all)
+        row_res.addWidget(self.btn_res_clear_sel)
+        row_res.addWidget(self.btn_res_zoom)
+        row_res.addWidget(self.lbl_res_count, 1)
+        row_res.addWidget(self.btn_res_export)
+        vr.addLayout(row_res)
         root.addWidget(box_res)
 
         # ---- file search ----
@@ -507,8 +536,7 @@ class AddressSearchDialog(QDialog):
         self.unselect_layer()
 
         # 結果・ファイル結果はクリア（フォルダは保持）
-        self.tbl_results.setRowCount(0)
-        self.tbl_results.setColumnCount(0)
+        self._clear_results_table()
         self.list_files.clear()
 
         self._save_state()
@@ -624,6 +652,13 @@ class AddressSearchDialog(QDialog):
         fields = layer.fields()
         field_names = [f.name() for f in fields]
 
+        self._result_layer_id = layer.id()
+        self._result_fids = [ft.id() for ft in feats]
+
+        # 再描画中に選択変更シグナルで地図の選択が書き換わらないように止める
+        self.tbl_results.blockSignals(True)
+        self.tbl_results.clearSelection()
+
         headers = ["FID"] + field_names
         self.tbl_results.setColumnCount(len(headers))
         self.tbl_results.setHorizontalHeaderLabels(headers)
@@ -645,6 +680,99 @@ class AddressSearchDialog(QDialog):
                 self.tbl_results.setItem(r, c, it)
 
         self.tbl_results.resizeColumnsToContents()
+        self.tbl_results.blockSignals(False)
+        self._update_result_count_label()
+
+    def _clear_results_table(self):
+        self.tbl_results.blockSignals(True)
+        self.tbl_results.setRowCount(0)
+        self.tbl_results.setColumnCount(0)
+        self.tbl_results.blockSignals(False)
+        self._result_layer_id = None
+        self._result_fids = []
+        self._update_result_count_label()
+
+    def _result_layer(self) -> Optional[QgsVectorLayer]:
+        """検索結果の元レイヤ（コンボを切り替えても結果の元レイヤを使う）"""
+        return self._get_layer_by_id(self._result_layer_id)
+
+    def _selected_result_fids(self) -> List[int]:
+        rows = sorted({idx.row() for idx in self.tbl_results.selectionModel().selectedRows()})
+        fids: List[int] = []
+        for r in rows:
+            it = self.tbl_results.item(r, 0)
+            if it is None:
+                continue
+            fid = it.data(Qt.ItemDataRole.UserRole)
+            if fid is not None:
+                fids.append(int(fid))
+        return fids
+
+    def _update_result_count_label(self):
+        total = self.tbl_results.rowCount()
+        n = len(self.tbl_results.selectionModel().selectedRows()) if total else 0
+        self.lbl_res_count.setText(f"選択：{n} 件 / 結果：{total} 件")
+
+    def _on_result_selection_changed(self):
+        """テーブルで選んだ行を地図上の選択にも反映（未選択なら検索結果すべてを選択）"""
+        self._update_result_count_label()
+        layer = self._result_layer()
+        if layer is None:
+            return
+        fids = self._selected_result_fids() or self._result_fids
+        try:
+            layer.selectByIds(fids)
+        except Exception:
+            pass
+
+    def _zoom_to_selected_results(self):
+        layer = self._result_layer()
+        if layer is None:
+            self._warn_no_layer()
+            return
+        fids = self._selected_result_fids()
+        if not fids:
+            self.iface.messageBar().pushWarning("検索結果", "ズームする行を選択してください")
+            return
+        layer.selectByIds(fids)
+        self.iface.mapCanvas().zoomToSelected(layer)
+
+    def export_selected_to_temp_layer(self):
+        """
+        選択した検索結果を一時レイヤ（メモリレイヤ）としてプロジェクトに追加する。
+        元レイヤと同じフィールド・ジオメトリ種別・座標系を引き継ぐ。
+        ※ 一時レイヤは QGIS を閉じると消えるため、残す場合は「エクスポート」で保存してください。
+        """
+        layer = self._result_layer()
+        if layer is None:
+            self.iface.messageBar().pushWarning("一時レイヤ出力", "先に検索を実行してください")
+            return
+        fids = self._selected_result_fids()
+        if not fids:
+            self.iface.messageBar().pushWarning(
+                "一時レイヤ出力", "出力する行を選択してください（Ctrl/Shift+クリックで複数選択）"
+            )
+            return
+
+        try:
+            req = QgsFeatureRequest().setFilterFids(fids)
+            tmp = layer.materialize(req)
+        except Exception as e:
+            self.iface.messageBar().pushCritical("一時レイヤ出力", f"作成に失敗しました: {e}")
+            return
+        if tmp is None or not tmp.isValid():
+            self.iface.messageBar().pushCritical("一時レイヤ出力", "一時レイヤを作成できませんでした")
+            return
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        tmp.setName(f"{layer.name()}_選択_{stamp}")
+        QgsProject.instance().addMapLayer(tmp)
+
+        self.iface.messageBar().pushSuccess(
+            "一時レイヤ出力",
+            f"{tmp.featureCount()} 件を一時レイヤ「{tmp.name()}」に出力しました"
+            "（QGIS終了で消えます。残す場合はエクスポートしてください）"
+        )
 
     def _zoom_from_result_row(self, row: int, col: int):
         layer = self._get_selected_layer()
